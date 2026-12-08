@@ -270,6 +270,10 @@ public class TermOrdValComparator extends FieldComparator<BytesRef> {
           terms = context.reader().terms(field);
           dense = terms != null && terms.getDocCount() == context.reader().maxDoc();
           enableSkipping = shouldEnableSkipping(dense);
+          if (fieldInfo.docValuesSkipIndexType() != DocValuesSkipIndexType.NONE) {
+            // Used while the competitive range has too many terms for postings
+            skipper = context.reader().getDocValuesSkipper(field);
+          }
         } else if (fieldInfo.docValuesSkipIndexType() != DocValuesSkipIndexType.NONE) {
           skipper = context.reader().getDocValuesSkipper(field);
           dense = skipper != null && skipper.docCount() == context.reader().maxDoc();
@@ -283,7 +287,7 @@ public class TermOrdValComparator extends FieldComparator<BytesRef> {
       if (enableSkipping) {
         if (terms != null) {
           competitiveState =
-              new PostingsBasedCompetitiveState(context, field, dense, values.termsEnum());
+              new PostingsBasedCompetitiveState(context, field, dense, values.termsEnum(), skipper);
         } else if (skipper != null) {
           competitiveState = new SkipperBasedCompetitiveState(context, skipper);
         } else {
@@ -524,8 +528,12 @@ public class TermOrdValComparator extends FieldComparator<BytesRef> {
     final UpdateableDocIdSetIterator iterator;
 
     CompetitiveState(LeafReaderContext context) {
-      iterator = new UpdateableDocIdSetIterator();
+      this(new UpdateableDocIdSetIterator());
       iterator.update(DocIdSetIterator.all(context.reader().maxDoc()));
+    }
+
+    CompetitiveState(UpdateableDocIdSetIterator iterator) {
+      this.iterator = iterator;
     }
 
     /**
@@ -563,6 +571,8 @@ public class TermOrdValComparator extends FieldComparator<BytesRef> {
     private final String field;
     private final boolean dense;
     private final TermsEnum docValuesTerms;
+    // Optional, used instead of postings when the competitive range is too large for them
+    private final SkipperBasedCompetitiveState skipperState;
     // Current competitive range, terms outside of it are lazily removed from the disjunction
     private int competitiveMinOrd;
     private int competitiveMaxOrd;
@@ -571,13 +581,20 @@ public class TermOrdValComparator extends FieldComparator<BytesRef> {
     private final DocIdSetIterator disjunctionIterator;
 
     PostingsBasedCompetitiveState(
-        LeafReaderContext context, String field, boolean dense, TermsEnum docValuesTerms) {
+        LeafReaderContext context,
+        String field,
+        boolean dense,
+        TermsEnum docValuesTerms,
+        DocValuesSkipper skipper) {
       super(context);
       this.context = context;
       this.maxDoc = context.reader().maxDoc();
       this.field = field;
       this.dense = dense;
       this.docValuesTerms = docValuesTerms;
+      // Shares this state's iterator, so it can be swapped for postings later on
+      this.skipperState =
+          skipper == null ? null : new SkipperBasedCompetitiveState(iterator, skipper, maxDoc);
       this.disjunctionIterator =
           new AbstractDocIdSetIterator() {
 
@@ -629,7 +646,11 @@ public class TermOrdValComparator extends FieldComparator<BytesRef> {
       final long remainingDocs = (long) maxDoc - nextDoc;
       if (size > maxTerms
           || (disjunction == null && (long) size * MIN_REMAINING_DOCS_PER_TERM > remainingDocs)) {
-        if (dense == false && docsWithField == null) {
+        // The range only shrinks, so this can't happen once the postings are used.
+        assert disjunction == null;
+        if (skipperState != null) {
+          skipperState.update(minOrd, maxOrd, nextDoc);
+        } else if (dense == false && docsWithField == null) {
           docsWithField = getSortedDocValues(context, field);
           iterator.update(docsWithField);
         }
@@ -701,9 +722,14 @@ public class TermOrdValComparator extends FieldComparator<BytesRef> {
     private State state = State.WARMING;
 
     SkipperBasedCompetitiveState(LeafReaderContext context, DocValuesSkipper skipper) {
-      super(context);
+      this(new UpdateableDocIdSetIterator(), skipper, context.reader().maxDoc());
+    }
+
+    SkipperBasedCompetitiveState(
+        UpdateableDocIdSetIterator iterator, DocValuesSkipper skipper, int maxDoc) {
+      super(iterator);
       this.skipper = skipper;
-      this.maxDoc = context.reader().maxDoc();
+      this.maxDoc = maxDoc;
       this.iterator.update(DocIdSetIterator.all(maxDoc));
     }
 

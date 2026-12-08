@@ -30,6 +30,7 @@ import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.lucene90.Lucene90DocValuesFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.FloatDocValuesField;
 import org.apache.lucene.document.FloatPoint;
 import org.apache.lucene.document.IntPoint;
@@ -42,6 +43,8 @@ import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValuesSkipIndexType;
+import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.FilterDirectoryReader;
@@ -1190,6 +1193,58 @@ public class TestSortOptimization extends LuceneTestCase {
         FieldDoc after = (FieldDoc) topDocs.scoreDocs[topDocs.scoreDocs.length - 1];
         topDocs = assertSort(reader, sort, 10, after);
         assertNonCompetitiveHitsAreSkipped(topDocs.totalHits.value(), numDocs / 10);
+      }
+    }
+  }
+
+  private static final FieldType POSTINGS_AND_SKIPPER_TYPE = new FieldType();
+
+  static {
+    POSTINGS_AND_SKIPPER_TYPE.setIndexOptions(IndexOptions.DOCS);
+    POSTINGS_AND_SKIPPER_TYPE.setOmitNorms(true);
+    POSTINGS_AND_SKIPPER_TYPE.setTokenized(false);
+    POSTINGS_AND_SKIPPER_TYPE.setDocValuesType(DocValuesType.SORTED);
+    POSTINGS_AND_SKIPPER_TYPE.setDocValuesSkipIndexType(DocValuesSkipIndexType.RANGE);
+    POSTINGS_AND_SKIPPER_TYPE.freeze();
+  }
+
+  private static IndexableField postingsAndSkipperField(String field, BytesRef value) {
+    return new Field(field, value, POSTINGS_AND_SKIPPER_TYPE);
+  }
+
+  public void testStringSortOptimizationBasedPostingsAndDVSkipper() throws IOException {
+    testStringSortOptimization(TestSortOptimization::postingsAndSkipperField);
+  }
+
+  public void testStringSortOptimizationWithMissingValuesBasedPostingsAndDVSkipper()
+      throws IOException {
+    testStringSortOptimizationWithMissingValues(TestSortOptimization::postingsAndSkipperField);
+  }
+
+  public void testStringSortUsesDVSkipperWhenTooManyTermsForPostings() throws IOException {
+    // Values follow doc ID order. The top 2000 hits need more terms than postings may use, so
+    // without a skip index no doc would be skipped. The skip index can still skip blocks.
+    final int numDocs = 30_000;
+    final int numHits = 2000;
+    try (Directory dir = newDirectory()) {
+      IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig());
+      for (int i = 0; i < numDocs; ++i) {
+        Document doc = new Document();
+        doc.add(
+            postingsAndSkipperField(
+                "my_field", new BytesRef(String.format(Locale.ROOT, "%09d", i))));
+        writer.addDocument(doc);
+      }
+      writer.forceMerge(1);
+      try (DirectoryReader reader = DirectoryReader.open(writer)) {
+        writer.close();
+        assertEquals(1, reader.leaves().size());
+        Sort sort = new Sort(new SortField("my_field", SortField.Type.STRING));
+        TopDocs topDocs = assertSort(reader, sort, numHits, null);
+        assertNonCompetitiveHitsAreSkipped(topDocs.totalHits.value(), numDocs / 2);
+        // Descending: every new doc is competitive, this only checks that hits are correct
+        assertSort(
+            reader, new Sort(new SortField("my_field", SortField.Type.STRING, true)), 10, null);
       }
     }
   }
